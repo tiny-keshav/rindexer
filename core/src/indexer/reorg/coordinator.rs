@@ -33,6 +33,23 @@ impl MismatchKind {
     }
 }
 
+/// The block numbers to fetch to fill the gap `[gap_start, gap_end)` in a window
+/// that keeps `capacity` blocks.
+///
+/// A gap no larger than the window is fetched whole. A larger one (the indexer was
+/// down, or the live stream fell behind) is fetched as its first block, whose parent
+/// must still match the window's latest block, plus the `capacity` blocks before
+/// `gap_end`, which are all the window will keep. Fetching every block in between,
+/// only for the window to prune it, is one RPC batch the size of the outage
+/// (millions of blocks on a fast chain) held in memory while the live stream waits.
+fn gap_block_numbers(gap_start: u64, gap_end: u64, capacity: usize) -> Vec<U64> {
+    let capacity = capacity as u64;
+    if gap_end - gap_start <= capacity {
+        return (gap_start..gap_end).map(U64::from).collect();
+    }
+    std::iter::once(gap_start).chain(gap_end - capacity..gap_end).map(U64::from).collect()
+}
+
 pub struct ReorgCoordinator {
     network: String,
     window: BlockChainWindow,
@@ -180,8 +197,9 @@ impl ReorgCoordinator {
                 }
 
                 // Gap detected: the poller skipped one or more blocks. Fetch the
-                // missing blocks from the canonical chain, then validate each one
-                // against the window to detect reorgs that happened during the gap.
+                // missing blocks the window can use from the canonical chain (see
+                // `gap_block_numbers`), then validate each one against the window to
+                // detect reorgs that happened during the gap.
                 let window_latest = self.window.latest_block().unwrap(); // safe: window non-empty
                 let gap_start = window_latest + 1;
                 let gap_end = block_number; // exclusive — we don't fetch block_number itself
@@ -194,7 +212,7 @@ impl ReorgCoordinator {
                         "Filling block gap in reorg window"
                     );
                     if let Some(provider) = &self.provider {
-                        let missing: Vec<U64> = (gap_start..gap_end).map(U64::from).collect();
+                        let missing = gap_block_numbers(gap_start, gap_end, self.window.capacity());
                         if let Ok(blocks) =
                             provider.get_block_by_number_batch(&missing, false).await
                         {
@@ -1104,6 +1122,67 @@ mod tests {
         let result = coordinator.on_new_block(100, hash(1), hash(0)).await.unwrap();
         assert!(result.is_none());
         assert!(coordinator.window.get(100).is_some());
+    }
+
+    #[test]
+    fn gap_block_numbers_fetches_a_gap_the_window_can_hold_whole() {
+        let numbers: Vec<u64> = gap_block_numbers(104, 108, 4).iter().map(|n| n.to()).collect();
+        assert_eq!(numbers, vec![104, 105, 106, 107]);
+    }
+
+    #[test]
+    fn gap_block_numbers_fetches_a_larger_gaps_first_block_and_the_window_before_its_end() {
+        let numbers: Vec<u64> =
+            gap_block_numbers(104, 1_400_000, 4).iter().map(|n| n.to()).collect();
+        assert_eq!(numbers, vec![104, 1_399_996, 1_399_997, 1_399_998, 1_399_999]);
+    }
+
+    fn window_of_four_100_to_103() -> BlockChainWindow {
+        let mut window = BlockChainWindow::try_new(4).unwrap();
+        for n in 100..=103u64 {
+            window.insert(n, hash(n as u8), hash(n as u8 - 1));
+        }
+        window
+    }
+
+    #[tokio::test]
+    async fn test_gap_larger_than_window_fetches_only_what_the_window_keeps() {
+        // The indexer was down: the window ends at 103 and the next tip is 1000.
+        let canonical: Vec<AnyRpcBlock> = (104..=999u64)
+            .map(|n| make_canonical_block(n, hash(n as u8), hash((n - 1) as u8)))
+            .collect();
+        let mock = Arc::new(MockChainProvider::new(1).with_blocks(canonical));
+        let provider: Arc<dyn ChainProvider> = mock.clone();
+        let mut coordinator = make_coordinator_with_provider(window_of_four_100_to_103(), provider);
+
+        let result = coordinator.on_new_block(1000, hash(232), hash(231)).await.unwrap();
+
+        assert!(result.is_none(), "a gap on the same chain is no reorg");
+        assert_eq!(mock.requested_blocks(), vec![104, 996, 997, 998, 999]);
+        assert_eq!(coordinator.window.block_numbers(), vec![997, 998, 999, 1000]);
+    }
+
+    #[tokio::test]
+    async fn test_gap_larger_than_window_still_detects_a_fork_at_its_start() {
+        // While the indexer was down, 102 and 103 were replaced (102', 103').
+        let mut canonical: Vec<AnyRpcBlock> = vec![
+            make_canonical_block(100, hash(100), hash(99)),
+            make_canonical_block(101, hash(101), hash(100)),
+            make_canonical_block(102, hash(202), hash(101)),
+            make_canonical_block(103, hash(203), hash(202)),
+            make_canonical_block(104, hash(104), hash(203)),
+        ];
+        canonical.extend(
+            (996..=999u64).map(|n| make_canonical_block(n, hash(n as u8), hash((n - 1) as u8))),
+        );
+        let provider: Arc<dyn ChainProvider> =
+            Arc::new(MockChainProvider::new(1).with_blocks(canonical));
+        let mut coordinator = make_coordinator_with_provider(window_of_four_100_to_103(), provider);
+
+        let result = coordinator.on_new_block(1000, hash(232), hash(231)).await.unwrap();
+
+        let task = result.expect("104's parent is not the window's 103: a reorg");
+        assert_eq!(task.fork_point, 102, "the window matches the chain through 101");
     }
 
     #[tokio::test]

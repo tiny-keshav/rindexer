@@ -1137,6 +1137,7 @@ pub mod mock {
         endpoint_switches: std::sync::atomic::AtomicU64,
         shared_tip_logs: Option<Arc<SharedTipLogs>>,
         head_limit: std::sync::atomic::AtomicU64,
+        requested_blocks: std::sync::Mutex<Vec<u64>>,
     }
 
     impl MockChainProvider {
@@ -1154,6 +1155,7 @@ pub mod mock {
                 endpoint_switches: std::sync::atomic::AtomicU64::new(0),
                 shared_tip_logs: None,
                 head_limit: std::sync::atomic::AtomicU64::new(u64::MAX),
+                requested_blocks: std::sync::Mutex::new(vec![]),
             }
         }
 
@@ -1166,6 +1168,11 @@ pub mod mock {
         /// Reasons passed to `flag_active_endpoint_degraded`, in call order.
         pub fn flagged_endpoint_reasons(&self) -> Vec<String> {
             self.flagged_endpoint_reasons.lock().expect("mutex poisoned").clone()
+        }
+
+        /// Block numbers asked of `get_block_by_number_batch`, in call order.
+        pub fn requested_blocks(&self) -> Vec<u64> {
+            self.requested_blocks.lock().expect("mutex poisoned").clone()
         }
 
         /// Simulate an endpoint failover on this provider (bumps the counter
@@ -1291,7 +1298,9 @@ pub mod mock {
             _include_txs: bool,
         ) -> Result<Vec<AnyRpcBlock>, ProviderError> {
             use std::collections::HashSet;
-            let requested: HashSet<u64> = block_numbers.iter().map(|n| n.to::<u64>()).collect();
+            let requested: Vec<u64> = block_numbers.iter().map(|n| n.to::<u64>()).collect();
+            self.requested_blocks.lock().expect("mutex poisoned").extend(&requested);
+            let requested: HashSet<u64> = requested.into_iter().collect();
             let blocks = match &self.block_batches {
                 Some(batches) => batches
                     .lock()

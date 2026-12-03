@@ -35,6 +35,11 @@ impl BlockChainWindow {
         self.entries.is_empty()
     }
 
+    /// The most blocks the window keeps; older ones are pruned on insert.
+    pub fn capacity(&self) -> usize {
+        self.max_window_size
+    }
+
     /// Validates whether `parent_hash` matches the stored hash of `block_number - 1`.
     pub fn validate_parent(&self, block_number: u64, parent_hash: B256) -> ParentValidation {
         let prev = match block_number.checked_sub(1) {
